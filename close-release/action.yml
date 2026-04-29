@@ -1,0 +1,128 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: action
+name: close-release
+
+inputs:
+  api-token:
+    description: 'CloudBees API Personal Access Token'
+    required: true
+  application-id:
+    description: 'The CloudBees application ID (provide this OR application-name + org-id)'
+    required: false
+  org-id:
+    description: 'CloudBees organization ID (required if using application-name)'
+    required: false
+  application-name:
+    description: 'Application name to resolve ID from (provide this OR application-id)'
+    required: false
+  release-id:
+    description: 'The release ID to close'
+    required: true
+
+outputs:
+  status:
+    description: Final release status after close
+    value: ${{steps.close-release.outputs.status}}
+  release-name:
+    description: Name of the closed release
+    value: ${{steps.close-release.outputs.release-name}}
+
+runs:
+  using: composite
+  steps:
+    - name: Close a release
+      id: close-release
+      uses: docker://ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+      shell: bash
+      env:
+        UNIFY_PAT: ${{ inputs.api-token }}
+        APPLICATION_ID: ${{ inputs.application-id }}
+        ORG_ID: ${{ inputs.org-id }}
+        APPLICATION_NAME: ${{ inputs.application-name }}
+        RELEASE_ID: ${{ inputs.release-id }}
+      run: |
+        cat > close_release.py << 'EOF'
+        #!/usr/bin/env -S uv run
+        # /// script
+        # requires-python = ">=3.11"
+        # dependencies = [
+        #   "httpx",
+        # ]
+        # ///
+
+        import httpx
+        import sys
+        import os
+        import json
+
+        pat = os.environ.get("UNIFY_PAT")
+        application_id = os.environ.get("APPLICATION_ID", "").strip()
+        org_id = os.environ.get("ORG_ID", "").strip()
+        application_name = os.environ.get("APPLICATION_NAME", "").strip()
+        release_id = os.environ.get("RELEASE_ID", "").strip()
+
+        if not pat:
+            print("ERROR: UNIFY_PAT not found in environment")
+            sys.exit(1)
+
+        if not release_id:
+            print("ERROR: RELEASE_ID not found in environment")
+            sys.exit(1)
+
+        headers = {"Authorization": f"Bearer {pat}"}
+
+        if not application_id:
+            if not org_id or not application_name:
+                print("ERROR: Either application-id or (org-id + application-name) must be provided")
+                sys.exit(1)
+
+            print(f"Resolving application ID for '{application_name}' in org '{org_id}'...")
+            url = f"https://api.cloudbees.io/v1/organizations/{org_id}/automations"
+            params = {"runs": "1", "pagination.pageLength": "1000", "typeFilter": "APPLICATION_FILTER"}
+            resp = httpx.get(url, params=params, headers=headers)
+
+            if resp.status_code != 200:
+                print(f"ERROR: Failed to fetch applications: {resp.status_code} {resp.text}")
+                sys.exit(1)
+
+            services = resp.json().get("services", [])
+            match = next((s for s in services if s.get("name") == application_name), None)
+
+            if not match:
+                print(f"ERROR: No application found with name '{application_name}'")
+                sys.exit(1)
+
+            application_id = match["id"]
+            print(f"Resolved application ID: {application_id}")
+
+        close_url = f"https://api.cloudbees.io/v3/applications/{application_id}/releases/{release_id}/close"
+        print(f"Closing release {release_id} for application {application_id}...")
+        resp = httpx.post(close_url, headers=headers)
+
+        if resp.status_code != 200:
+            print(f"ERROR: Close release failed with status {resp.status_code}")
+            print(f"Response: {resp.text}")
+            sys.exit(1)
+
+        data = resp.json()
+        release = data.get("release", {})
+        status = release.get("status", "UNKNOWN")
+        release_name = release.get("releaseName", "")
+
+        print(f"Release status: {status}")
+        print(f"Release name: {release_name}")
+
+        output_dir = os.environ.get("CLOUDBEES_OUTPUTS")
+        if output_dir and os.path.isdir(output_dir):
+            with open(os.path.join(output_dir, "status"), "w") as f:
+                f.write(status)
+            with open(os.path.join(output_dir, "release-name"), "w") as f:
+                f.write(release_name)
+
+        print(f"\nOutputs set:")
+        print(f"  status: {status}")
+        print(f"  release-name: {release_name}")
+        EOF
+
+        chmod +x close_release.py
+        ./close_release.py

@@ -1,0 +1,226 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: action
+name: create-release
+
+inputs:
+  api-token:
+    description: 'CloudBees API Personal Access Token'
+    required: true
+  application-id:
+    description: 'The CloudBees application ID (provide this OR application-name + org-id)'
+    required: false
+  org-id:
+    description: 'CloudBees organization ID (required if using application-name)'
+    required: false
+  application-name:
+    description: 'Application name to resolve ID from (provide this OR application-id)'
+    required: false
+  automation-name:
+    description: 'Workflow filename (e.g. full-release.yaml) to use for the release'
+    required: true
+  release-name:
+    description: 'Name for the new release (e.g. v1.0.4)'
+    required: true
+  manifest:
+    description: 'JSON manifest with artifactVersions'
+    required: true
+  parameters:
+    description: 'Optional workflow parameters (JSON or key:value lines, e.g. {"environment":"qa"} or environment: qa)'
+    required: false
+    default: ''
+  description:
+    description: 'Optional description for the release'
+    required: false
+    default: ''
+
+outputs:
+  release-id:
+    description: ID of the created release
+    value: ${{steps.create-release.outputs.release-id}}
+  application-id:
+    description: Application ID the release was created for
+    value: ${{steps.create-release.outputs.application-id}}
+  status:
+    description: Status of the created release
+    value: ${{steps.create-release.outputs.status}}
+
+runs:
+  using: composite
+  steps:
+    - name: Create a release
+      id: create-release
+      uses: docker://ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+      shell: bash
+      env:
+        UNIFY_PAT: ${{ inputs.api-token }}
+        APPLICATION_ID: ${{ inputs.application-id }}
+        ORG_ID: ${{ inputs.org-id }}
+        APPLICATION_NAME: ${{ inputs.application-name }}
+        AUTOMATION_NAME: ${{ inputs.automation-name }}
+        RELEASE_NAME: ${{ inputs.release-name }}
+        MANIFEST: ${{ inputs.manifest }}
+        RELEASE_PARAMETERS: ${{ inputs.parameters }}
+        DESCRIPTION: ${{ inputs.description }}
+      run: |
+        cat > create_release.py << 'EOF'
+        #!/usr/bin/env -S uv run
+        # /// script
+        # requires-python = ">=3.11"
+        # dependencies = [
+        #   "httpx",
+        # ]
+        # ///
+
+        import httpx
+        import sys
+        import os
+        import json
+
+        pat = os.environ.get("UNIFY_PAT")
+        application_id = os.environ.get("APPLICATION_ID", "").strip()
+        org_id = os.environ.get("ORG_ID", "").strip()
+        application_name = os.environ.get("APPLICATION_NAME", "").strip()
+        automation_name = os.environ.get("AUTOMATION_NAME", "").strip()
+        release_name = os.environ.get("RELEASE_NAME", "").strip()
+        manifest_raw = os.environ.get("MANIFEST", "").strip()
+        parameters_raw = os.environ.get("RELEASE_PARAMETERS", "").strip()
+        description = os.environ.get("DESCRIPTION", "").strip()
+
+        if not pat:
+            print("ERROR: UNIFY_PAT not found in environment")
+            sys.exit(1)
+
+        if not release_name:
+            print("ERROR: RELEASE_NAME not found in environment")
+            sys.exit(1)
+
+        if not manifest_raw:
+            print("ERROR: MANIFEST not found in environment")
+            sys.exit(1)
+
+        if not automation_name:
+            print("ERROR: AUTOMATION_NAME not found in environment")
+            sys.exit(1)
+
+        headers = {"Authorization": f"Bearer {pat}"}
+
+        if not application_id:
+            if not org_id or not application_name:
+                print("ERROR: Either application-id or (org-id + application-name) must be provided")
+                sys.exit(1)
+
+            print(f"Resolving application ID for '{application_name}' in org '{org_id}'...")
+            url = f"https://api.cloudbees.io/v1/organizations/{org_id}/automations"
+            params = {"runs": "1", "pagination.pageLength": "1000", "typeFilter": "APPLICATION_FILTER"}
+            resp = httpx.get(url, params=params, headers=headers)
+
+            if resp.status_code != 200:
+                print(f"ERROR: Failed to fetch applications: {resp.status_code} {resp.text}")
+                sys.exit(1)
+
+            services = resp.json().get("services", [])
+            match = next((s for s in services if s.get("name") == application_name), None)
+
+            if not match:
+                print(f"ERROR: No application found with name '{application_name}'")
+                sys.exit(1)
+
+            application_id = match["id"]
+            print(f"Resolved application ID: {application_id}")
+
+        print(f"Resolving automation ID for workflow '{automation_name}'...")
+        endpoints_url = f"https://api.cloudbees.io/v1/resources/{application_id}/endpoints"
+        endpoints_params = {
+            "filter.contributionTypes": "cb.platform.application-release-workflow",
+            "parents": "true",
+            "pagination.pageLength": "1000",
+        }
+        endpoints_resp = httpx.get(endpoints_url, params=endpoints_params, headers=headers)
+
+        if endpoints_resp.status_code != 200:
+            print(f"ERROR: Failed to fetch endpoints: {endpoints_resp.status_code} {endpoints_resp.text}")
+            sys.exit(1)
+
+        endpoints = endpoints_resp.json().get("endpoints", [])
+        endpoint_match = next((e for e in endpoints if e.get("name") == automation_name), None)
+
+        if not endpoint_match:
+            print(f"ERROR: No release workflow found with name '{automation_name}'")
+            sys.exit(1)
+
+        properties = endpoint_match.get("properties", [])
+        automation_id_prop = next((p for p in properties if p.get("name") == "automationId"), None)
+
+        if not automation_id_prop:
+            print(f"ERROR: automationId property not found on workflow '{automation_name}'")
+            sys.exit(1)
+
+        automation_id = automation_id_prop.get("string", "")
+        print(f"Resolved automation ID: {automation_id}")
+
+        try:
+            manifest = json.loads(manifest_raw)
+        except json.JSONDecodeError as e:
+            print(f"ERROR: Failed to parse manifest JSON: {e}")
+            sys.exit(1)
+
+        workflow_inputs = {}
+        if parameters_raw:
+            stripped = parameters_raw.strip()
+            if stripped.startswith("{"):
+                try:
+                    workflow_inputs = json.loads(stripped)
+                except json.JSONDecodeError as e:
+                    print(f"ERROR: Failed to parse parameters JSON: {e}")
+                    sys.exit(1)
+            else:
+                for line in stripped.splitlines():
+                    line = line.strip()
+                    if not line or ":" not in line:
+                        continue
+                    key, _, value = line.partition(":")
+                    workflow_inputs[key.strip()] = value.strip()
+
+        body = {
+            "applicationId": application_id,
+            "releaseName": release_name,
+            "description": description,
+            "automationId": automation_id,
+            "manifest": manifest,
+            "inputs": workflow_inputs,
+        }
+
+        create_url = f"https://api.cloudbees.io/v3/applications/{application_id}/releases"
+        print(f"Creating release '{release_name}' for application {application_id}...")
+        resp = httpx.post(create_url, json=body, headers=headers)
+
+        if resp.status_code != 200:
+            print(f"ERROR: Create release failed with status {resp.status_code}")
+            print(f"Response: {resp.text}")
+            sys.exit(1)
+
+        data = resp.json()
+        release = data.get("release", {})
+        new_release_id = release.get("releaseId", "")
+        status = release.get("status", "UNKNOWN")
+
+        print(f"Release created: {new_release_id}")
+        print(f"Status: {status}")
+
+        output_dir = os.environ.get("CLOUDBEES_OUTPUTS")
+        if output_dir and os.path.isdir(output_dir):
+            with open(os.path.join(output_dir, "release-id"), "w") as f:
+                f.write(new_release_id)
+            with open(os.path.join(output_dir, "application-id"), "w") as f:
+                f.write(application_id)
+            with open(os.path.join(output_dir, "status"), "w") as f:
+                f.write(status)
+
+        print(f"\nOutputs set:")
+        print(f"  release-id: {new_release_id}")
+        print(f"  application-id: {application_id}")
+        print(f"  status: {status}")
+        EOF
+
+        chmod +x create_release.py
+        ./create_release.py
